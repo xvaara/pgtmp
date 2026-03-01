@@ -1,4 +1,6 @@
 #!/bin/bash
+# Based on the original pglite script by solidsnack:
+# https://github.com/solidsnack/pglite
 set -o errexit -o nounset -o pipefail
 function -h {
 cat <<USAGE
