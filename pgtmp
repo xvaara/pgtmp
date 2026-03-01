@@ -1,0 +1,438 @@
+#!/bin/bash
+set -o errexit -o nounset -o pipefail
+function -h {
+cat <<USAGE
+ USAGE: pgtmp (-d|--directory <path>)?
+        pgtmp setup (-d|--directory <path>)?
+        pgtmp url (-d|--directory <path>)?
+        pgtmp start|stop|restart|status (-d|--directory <path>)?
+        pgtmp connect (-d|--directory <path>)?
+        pgtmp logs (-d|--directory <path>)?
+        pgtmp reset (-d|--directory <path>)?
+        pgtmp rm (-d|--directory <path>)?
+
+  Creates and manages the lifecycle of a Postgres database, using the system
+  server installation.
+
+  This is intended to facilitate embedded applications, ephemeral database for
+  data processing applications, and testing.
+
+ pgtmp setup
+
+  Create the database directory. Interactively prompts for:
+    - Role name (default: current username)
+    - Whether to bind to localhost:5432
+    - Extensions to install (default: timescaledb)
+    - Ephemeral speed optimizations (disable fsync, etc.)
+    - Tune command (default: timescaledb-tune)
+
+ pgtmp url
+
+  Obtain the Postgres URL for connecting (always a UNIX socket-based URL).
+
+ pgtmp start|stop|restart|status
+
+  Start, stop, restart or poll the status of the server.
+
+ pgtmp connect
+
+  Connect to the database, starting the server if it's not already started.
+
+ pgtmp logs
+
+  Tail the server log.
+
+ pgtmp reset
+
+  Stop the server, wipe the database and log, then re-initialize using the
+  saved config. Does not re-prompt — reuses role, extensions, tune, etc.
+
+ pgtmp rm
+
+  Remove the database directory, its configuration, and /tmp socket symlink.
+
+ -d|--directory /path/to/data
+
+  Defaults to \`$root\`.
+
+USAGE
+}; function --help { -h ;}                 # A nice way to handle -h and --help
+export LC_ALL=en_US.UTF-8                    # A locale that works consistently
+
+args=()
+root=./var
+admin="$(whoami)"
+role=
+bind_localhost=n
+port=5432
+extensions=
+unsafe_speed=n
+tune_cmd=
+
+function main {
+  local args=()
+  while [[ $# -gt 0 ]]
+  do
+    case "$1" in
+      start|stop|restart|status)
+                           args+=( ctl "$1" ) ;;
+      rm)                  args+=( clean ) ;;
+      reset)               args+=( reset ) ;;
+      -d|--directory)      root="$2" ; shift ;;
+      --)                  args+=( "$@" ) ; break ;;
+      *)                   args+=( "$1" ) ;;
+    esac
+    shift
+  done
+
+  load_config
+
+  if [[ ${#args[@]} -gt 0 ]]
+  then "${args[@]}"
+  else setup && connect
+  fi
+}
+
+function load_config {
+  if [[ -f "$root"/config ]]; then
+    source "$root"/config
+  fi
+  # Default role to current user if not set
+  [[ -n "$role" ]] || role="$admin"
+}
+
+function save_config {
+  mkdir -p "$root"
+  cat > "$root"/config <<EOF
+role='$(printf '%s' "$role" | sed "s/'/'\\\\''/g")'
+bind_localhost='$(printf '%s' "$bind_localhost" | sed "s/'/'\\\\''/g")'
+port='$(printf '%s' "$port" | sed "s/'/'\\\\''/g")'
+extensions='$(printf '%s' "$extensions" | sed "s/'/'\\\\''/g")'
+unsafe_speed='$(printf '%s' "$unsafe_speed" | sed "s/'/'\\\\''/g")'
+tune_cmd='$(printf '%s' "$tune_cmd" | sed "s/'/'\\\\''/g")'
+EOF
+}
+
+function check_port {
+  local check_port="${1:-$port}"
+  # Check TCP port
+  if lsof -iTCP:"$check_port" -sTCP:LISTEN -P -n >/dev/null 2>&1; then
+    local pid
+    pid="$(lsof -iTCP:"$check_port" -sTCP:LISTEN -P -n -t 2>/dev/null | head -1)"
+    msg "Port $check_port is already in use (pid: ${pid:-unknown})"
+    return 1
+  fi
+  # Check unix socket in /tmp
+  local sock="/tmp/.s.PGSQL.$check_port"
+  if [[ -S "$sock" ]] || { [[ -L "$sock" ]] && [[ -S "$(readlink "$sock")" ]]; }; then
+    msg "Unix socket $sock already exists"
+    return 1
+  fi
+  return 0
+}
+
+function resolve_port_conflict {
+  local input
+  while ! check_port "$port"; do
+    msg ""
+    read -rp "Enter a different port (or 'q' to quit) [$((port + 1))]: " input </dev/tty
+    if [[ "$input" == q* ]]; then
+      err "Aborted due to port conflict"
+    fi
+    port="${input:-$((port + 1))}"
+  done
+}
+
+function prompt_setup {
+  local input
+
+  read -rp "Role name [$admin]: " input
+  role="${input:-$admin}"
+
+  read -rp "Bind to localhost:5432? [y/N]: " input
+  bind_localhost="${input:-n}"
+  bind_localhost="$(echo "$bind_localhost" | tr '[:upper:]' '[:lower:]')"
+
+  if [[ "$bind_localhost" == y* ]]; then
+    read -rp "Port [5432]: " input
+    port="${input:-5432}"
+  fi
+
+  resolve_port_conflict
+
+  read -rp "Extensions to install [timescaledb]: " input
+  extensions="${input:-timescaledb}"
+
+  read -rp "Optimize for ephemeral dev/test (disable fsync, etc.)? [Y/n]: " input
+  unsafe_speed="${input:-y}"
+  unsafe_speed="$(echo "$unsafe_speed" | tr '[:upper:]' '[:lower:]')"
+
+  read -rp "Run a tune command? [Y/n]: " input
+  local run_tune="${input:-y}"
+  run_tune="$(echo "$run_tune" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$run_tune" == y* ]]; then
+    local default_tune="timescaledb-tune --conf-path $(cd "$root" 2>/dev/null && pwd -P || echo "$(pwd)/$root")/db/postgresql.conf --memory 1GB --cpus 2 --yes"
+    read -rp "Tune command [$default_tune]: " input
+    tune_cmd="${input:-$default_tune}"
+  else
+    tune_cmd=
+  fi
+}
+
+function setup {
+  if [[ -d "$root" ]]
+  then msg "NB: Skipping setup; dir exists: $root"
+  else
+    prompt_setup
+    save_config
+    initialize
+  fi
+}
+
+function connect {
+  if ! is_running
+  then
+    start_server
+    trap finalize EXIT
+  fi
+  sql "$@"
+}
+
+function url {
+  out "postgres://$role@[$(absroot)]/$role"
+}
+
+function absroot {
+  cd "$root" && pwd -P
+}
+
+function symlink_socket {
+  local abs sock
+  abs="$(absroot)"
+  sock=".s.PGSQL.$port"
+  local src="$abs/$sock"
+  local dst="/tmp/$sock"
+
+  # Remove stale symlink
+  if [[ -L "$dst" ]]; then
+    local target
+    target="$(readlink "$dst")" || true
+    if [[ ! -S "$target" ]]; then
+      msg "Removing stale socket symlink: $dst -> $target"
+      rm -f "$dst"
+    else
+      # Symlink exists and points to a live socket — not ours
+      if [[ "$target" != "$src" ]]; then
+        msg "Warning: /tmp socket already in use by another instance: $target"
+        return 0
+      fi
+      return 0
+    fi
+  elif [[ -e "$dst" ]]; then
+    msg "Warning: $dst exists and is not a symlink; skipping"
+    return 0
+  fi
+
+  if [[ -S "$src" ]]; then
+    ln -sf "$src" "$dst"
+    msg "Symlinked socket: $dst -> $src"
+  fi
+}
+
+function remove_socket_symlink {
+  local abs
+  abs="$(absroot 2>/dev/null)" || return 0
+  local sock=".s.PGSQL.$port"
+  local dst="/tmp/$sock"
+  if [[ -L "$dst" ]]; then
+    local target
+    target="$(readlink "$dst")" || true
+    if [[ "$target" == "$abs/$sock" ]]; then
+      rm -f "$dst"
+      msg "Removed socket symlink: $dst"
+    fi
+  fi
+}
+
+function start_server {
+  if ! check_port 2>/dev/null; then
+    resolve_port_conflict
+    update_port_in_conf
+    save_config
+  fi
+  pg_ctl -D "$root"/db -l "$root"/log start -w "$@"
+  symlink_socket
+}
+
+function update_port_in_conf {
+  local conf_path="$root/db/postgresql.conf"
+  local tmp=/tmp/pglite-port~"$(whoami)".$$
+  ( trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp"
+    sed "s|^[[:space:]#]*port[[:space:]]*=.*$|port = $port|" "$conf_path" > "$tmp"/conf
+    cat "$tmp"/conf > "$conf_path" )
+}
+
+function stop_server {
+  remove_socket_symlink
+  pg_ctl -D "$root"/db -l "$root"/log stop "$@"
+}
+
+function ctl {
+  case "$1" in
+    start)   shift ; start_server "$@" ;;
+    stop)    shift ; stop_server "$@" ;;
+    restart) shift ; stop_server -m fast "$@" ; start_server ;;
+    *)       pg_ctl -D "$root"/db -l "$root"/log "$@" ;;
+  esac
+}
+
+function sql {
+  psql -h "$(absroot)" --dbname="user=$role dbname=$role" "$@"
+}
+
+function sql_admin {
+  psql -h "$(absroot)" --dbname="user=$admin dbname=template1" "$@"
+}
+
+function logs {
+  tail -qF "$root"/log
+}
+
+function init_cluster_directory {
+  local tmp=/tmp/pglite~"$(whoami)".$$ abs=
+
+  initdb -D "$root"/db -A trust --locale en_US.UTF-8
+  abs="$(absroot)"
+
+  local listen_conf="listen_addresses = ''"
+  if [[ "${bind_localhost}" == y* ]]; then
+    listen_conf="listen_addresses = 'localhost'"
+  fi
+
+  ( trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp"
+    sed "s|^#*unix_socket_directory = .*$|unix_socket_directory = '"$abs"'|
+         s|^#*unix_socket_directories = .*$|unix_socket_directories = '"$abs"'|
+         s|^#*listen_addresses = .*$|$listen_conf|
+         s|^#*datestyle = .*$|datestyle = 'iso, ymd'|
+         s|^#*intervalstyle = .*$|intervalstyle = 'iso_8601'|
+         s|^#*timezone = .*$|timezone = 'UTC'|
+         s|^#*port = .*$|port = $port|
+         s|^#*shared_preload_libraries = .*$|shared_preload_libraries = '${extensions:-}'|
+        " "$root"/db/postgresql.conf > "$tmp"/conf
+
+    cat "$tmp"/conf > "$root"/db/postgresql.conf )
+}
+
+function init_extensions {
+  if [[ -z "${extensions:-}" ]]; then return 0; fi
+  local ext
+  IFS=',' read -ra ext_list <<< "$extensions"
+  for ext in "${ext_list[@]}"; do
+    ext="$(echo "$ext" | xargs)"  # trim whitespace
+    msg "Creating extension: $ext"
+    sql -v ON_ERROR_STOP=on -c "CREATE EXTENSION IF NOT EXISTS \"$ext\" CASCADE;" || {
+      msg "Warning: failed to create extension $ext (may need shared_preload_libraries restart)"
+    }
+  done
+}
+
+function run_tune {
+  if [[ -z "${tune_cmd:-}" ]]; then return 0; fi
+  msg "Running tune command: $tune_cmd"
+  eval "$tune_cmd" || msg "Warning: tune command failed"
+}
+
+function apply_speed_config {
+  if [[ "${unsafe_speed}" != y* ]]; then return 0; fi
+  local conf_path="$root/db/postgresql.conf"
+  local tmp=/tmp/pglite-speed~"$(whoami)".$$
+  msg "Applying ephemeral speed optimizations..."
+
+  # Use [[:space:]#]* to match any leading whitespace/comments that tune may
+  # have reformatted, and match both commented and uncommented lines.
+  ( trap 'rm -rf "$tmp"' EXIT
+    mkdir -p "$tmp"
+    sed "
+s|^[[:space:]#]*fsync[[:space:]]*=.*$|fsync = off|
+s|^[[:space:]#]*full_page_writes[[:space:]]*=.*$|full_page_writes = off|
+s|^[[:space:]#]*synchronous_commit[[:space:]]*=.*$|synchronous_commit = off|
+s|^[[:space:]#]*wal_level[[:space:]]*=.*$|wal_level = minimal|
+s|^[[:space:]#]*max_wal_senders[[:space:]]*=.*$|max_wal_senders = 0|
+s|^[[:space:]#]*checkpoint_completion_target[[:space:]]*=.*$|checkpoint_completion_target = 0.9|
+s|^[[:space:]#]*random_page_cost[[:space:]]*=.*$|random_page_cost = 1.1|
+s|^[[:space:]#]*effective_io_concurrency[[:space:]]*=.*$|effective_io_concurrency = 200|
+s|^[[:space:]#]*wal_buffers[[:space:]]*=.*$|wal_buffers = 64MB|
+s|^[[:space:]#]*min_wal_size[[:space:]]*=.*$|min_wal_size = 80MB|
+s|^[[:space:]#]*max_wal_size[[:space:]]*=.*$|max_wal_size = 2GB|
+        " "$conf_path" > "$tmp"/conf
+    cat "$tmp"/conf > "$conf_path" )
+}
+
+function init_database_and_user {
+sql_admin -v ON_ERROR_STOP=on <<SQL
+  CREATE ROLE "$role" WITH SUPERUSER LOGIN REPLICATION;
+  CREATE DATABASE "$role" WITH OWNER "$role";
+SQL
+}
+
+function finalize {
+  local code=$?
+  remove_socket_symlink
+  pg_ctl -D "$root"/db stop -m fast 2>/dev/null || true
+  kill %1 2>/dev/null || true
+  exit $code
+}
+
+function initialize {
+  init_cluster_directory
+  trap finalize EXIT
+  touch "$root"/log
+  tail -qF "$root"/log &
+  pg_ctl -D "$root"/db -l "$root"/log start -w
+  init_database_and_user
+  init_extensions
+  pg_ctl -D "$root"/db stop -w
+  run_tune
+  apply_speed_config
+  kill %1
+  wait %1 2>/dev/null || true
+}
+
+function is_running {
+  pg_ctl -D "$root"/db -l "$root"/log status | grep -Fq 'server is running'
+}
+
+function reset {
+  if is_running 2>/dev/null; then
+    msg "Stopping server..."
+    stop_server -m fast
+  fi
+  remove_socket_symlink
+  msg "Removing database files: $root/db"
+  [[ ! -e "$root"/db ]] || rm -r "$root"/db
+  [[ ! -e "$root"/log ]] || rm "$root"/log
+  msg "Re-initializing..."
+  initialize
+}
+
+function clean {
+  remove_socket_symlink
+  msg "Removing: $root"
+  [[ ! -e "$root" ]] || rm -r "$root"
+}
+
+##################################################################### Utilities
+
+function msg { out "$*" >&2 ;}
+function err { local x=$? ; msg "$*" ; return $(( $x == 0 ? 1 : $x )) ;}
+function out { printf '%s\n' "$*" ;}
+
+# Handles "no-match" exit code specified by POSIX for filtering tools.
+function maybe { "$@" || return $(( $? == 1 ? 0 : $? )) ;}
+
+
+######################### Delegates to subcommands or runs main, as appropriate
+
+main "$@"
