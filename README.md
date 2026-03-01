@@ -165,3 +165,7 @@ pgtmp reset          # wipes data, re-creates from saved config
 ## License
 
 MIT
+
+## Credits
+
+Originally based on [pglite](https://github.com/solidsnack/pglite) by solidsnack.
