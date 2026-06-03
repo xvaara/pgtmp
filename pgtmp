@@ -6,9 +6,9 @@ function -h {
 cat <<USAGE
  USAGE: pgtmp (-d|--directory <path>)?
         pgtmp setup (-d|--directory <path>)?
-        pgtmp url (-d|--directory <path>)?
+        pgtmp url [database] [role] (-d|--directory <path>)?
         pgtmp start|stop|restart|status (-d|--directory <path>)?
-        pgtmp connect (-d|--directory <path>)?
+        pgtmp connect [database] [role] (-d|--directory <path>)?
         pgtmp logs (-d|--directory <path>)?
         pgtmp reset (-d|--directory <path>)?
         pgtmp rm (-d|--directory <path>)?
@@ -28,17 +28,29 @@ cat <<USAGE
     - Ephemeral speed optimizations (disable fsync, etc.)
     - Tune command (default: timescaledb-tune)
 
- pgtmp url
+ pgtmp url [database] [role]
 
   Obtain the Postgres URL for connecting (always a UNIX socket-based URL).
+  Both default to the configured role (the pgtmp one-role/one-database
+  convention). Pass [database] and/or [role] to target a different database
+  in the cluster -- e.g. a restored production dump whose database and owning
+  role are not named after you:
+
+    pgtmp url sirate mairi
 
  pgtmp start|stop|restart|status
 
   Start, stop, restart or poll the status of the server.
 
- pgtmp connect
+ pgtmp connect [database] [role]
 
   Connect to the database, starting the server if it's not already started.
+  Both default to the configured role; pass [database] and/or [role] to open a
+  psql session against a different database in the cluster (e.g. a restored
+  production dump). Any further arguments are forwarded to psql:
+
+    pgtmp connect sirate mairi
+    pgtmp connect sirate mairi -c 'select count(*) from app_public.weathers'
 
  pgtmp logs
 
@@ -192,16 +204,20 @@ function setup {
 }
 
 function connect {
+  local db="${1:-$role}" conn_role="${2:-$role}"
+  [[ $# -ge 1 ]] && shift
+  [[ $# -ge 1 ]] && shift
   if ! is_running
   then
     start_server
     trap finalize EXIT
   fi
-  sql "$@"
+  psql -h "$(absroot)" -p "$port" --dbname="user=$conn_role dbname=$db" "$@"
 }
 
 function url {
-  out "postgres://$role@[$(absroot)]/$role"
+  local db="${1:-$role}" conn_role="${2:-$role}"
+  out "postgres://$conn_role@[$(absroot)]:$port/$db"
 }
 
 function absroot {
@@ -290,11 +306,11 @@ function ctl {
 }
 
 function sql {
-  psql -h "$(absroot)" --dbname="user=$role dbname=$role" "$@"
+  psql -h "$(absroot)" -p "$port" --dbname="user=$role dbname=$role" "$@"
 }
 
 function sql_admin {
-  psql -h "$(absroot)" --dbname="user=$admin dbname=template1" "$@"
+  psql -h "$(absroot)" -p "$port" --dbname="user=$admin dbname=template1" "$@"
 }
 
 function logs {
