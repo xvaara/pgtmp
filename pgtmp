@@ -32,9 +32,9 @@ cat <<USAGE
 
   Obtain the Postgres URL for connecting (always a UNIX socket-based URL).
   Both default to the configured role (the pgtmp one-role/one-database
-  convention). Pass [database] and/or [role] to target a different database
-  in the cluster -- e.g. a restored production dump whose database and owning
-  role are not named after you:
+  convention). Pass [database], optionally followed by [role], to target a
+  different database in the cluster -- e.g. a restored production dump whose
+  database and owning role are not named after you:
 
     pgtmp url sirate mairi
 
@@ -45,9 +45,9 @@ cat <<USAGE
  pgtmp connect [database] [role]
 
   Connect to the database, starting the server if it's not already started.
-  Both default to the configured role; pass [database] and/or [role] to open a
-  psql session against a different database in the cluster (e.g. a restored
-  production dump). Any further arguments are forwarded to psql:
+  Both default to the configured role; pass [database], optionally followed by
+  [role], to open a psql session against a different database in the cluster
+  (e.g. a restored production dump). Any further arguments are forwarded to psql:
 
     pgtmp connect sirate mairi
     pgtmp connect sirate mairi -c 'select count(*) from app_public.weathers'
@@ -227,9 +227,12 @@ function setup {
 }
 
 function connect {
-  local db="${1:-$role}" conn_role="${2:-$role}"
-  [[ $# -ge 1 ]] && shift
-  [[ $# -ge 1 ]] && shift
+  local db="$role" conn_role="$role"
+  # Consume optional positional [database] [role], but stop at the first arg
+  # that looks like a psql option so flag-only calls (e.g. `connect -c '...'`)
+  # still pass through untouched.
+  [[ $# -ge 1 && "$1" != -* ]] && { db="$1" ; shift ; }
+  [[ $# -ge 1 && "$1" != -* ]] && { conn_role="$1" ; shift ; }
   if ! is_running
   then
     start_server
@@ -240,7 +243,9 @@ function connect {
 }
 
 function url {
-  local db="${1:-$role}" conn_role="${2:-$role}"
+  local db="$role" conn_role="$role"
+  [[ $# -ge 1 && "$1" != -* ]] && { db="$1" ; shift ; }
+  [[ $# -ge 1 && "$1" != -* ]] && { conn_role="$1" ; shift ; }
   sync_port_to_running
   out "postgres://$conn_role@[$(absroot)]:$port/$db"
 }
