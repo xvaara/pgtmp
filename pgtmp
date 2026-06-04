@@ -245,7 +245,7 @@ function connect {
     trap finalize EXIT
   fi
   sync_port_to_running
-  psql -h "$(absroot)" -p "$port" --dbname="user=$conn_role dbname=$db" "$@"
+  psql -h "$(absroot)" -p "$port" -U "$conn_role" -d "$db" "$@"
 }
 
 function url {
@@ -343,12 +343,12 @@ function ctl {
 
 function sql {
   sync_port_to_running
-  psql -h "$(absroot)" -p "$port" --dbname="user=$role dbname=$role" "$@"
+  psql -h "$(absroot)" -p "$port" -U "$role" -d "$role" "$@"
 }
 
 function sql_admin {
   sync_port_to_running
-  psql -h "$(absroot)" -p "$port" --dbname="user=$admin dbname=template1" "$@"
+  psql -h "$(absroot)" -p "$port" -U "$admin" -d template1 "$@"
 }
 
 function logs {
