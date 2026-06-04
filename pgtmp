@@ -157,6 +157,29 @@ function resolve_port_conflict {
   done
 }
 
+function running_port {
+  # Echo the port the live server is actually listening on, read from
+  # postmaster.pid (line 4). Empty (and exit 0) if not running/unreadable.
+  local pidfile="$root/db/postmaster.pid" p
+  [[ -f "$pidfile" ]] || return 0
+  is_running 2>/dev/null || return 0
+  p="$(sed -n '4p' "$pidfile" 2>/dev/null || true)"
+  [[ "$p" =~ ^[0-9]+$ ]] && printf '%s' "$p"
+  return 0
+}
+
+function sync_port_to_running {
+  # If the server is already running on a port that differs from the config
+  # (e.g. a stale config from an older pgtmp), trust the live server. Avoids
+  # building a socket path for a port nothing is listening on.
+  local actual
+  actual="$(running_port)"
+  if [[ -n "$actual" && "$actual" != "$port" ]]; then
+    msg "NB: server already running on port $actual (config says $port); using $actual"
+    port="$actual"
+  fi
+}
+
 function prompt_setup {
   local input
 
@@ -212,11 +235,13 @@ function connect {
     start_server
     trap finalize EXIT
   fi
+  sync_port_to_running
   psql -h "$(absroot)" -p "$port" --dbname="user=$conn_role dbname=$db" "$@"
 }
 
 function url {
   local db="${1:-$role}" conn_role="${2:-$role}"
+  sync_port_to_running
   out "postgres://$conn_role@[$(absroot)]:$port/$db"
 }
 
@@ -306,10 +331,12 @@ function ctl {
 }
 
 function sql {
+  sync_port_to_running
   psql -h "$(absroot)" -p "$port" --dbname="user=$role dbname=$role" "$@"
 }
 
 function sql_admin {
+  sync_port_to_running
   psql -h "$(absroot)" -p "$port" --dbname="user=$admin dbname=template1" "$@"
 }
 
