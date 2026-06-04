@@ -177,6 +177,12 @@ function sync_port_to_running {
   if [[ -n "$actual" && "$actual" != "$port" ]]; then
     msg "NB: server already running on port $actual (config says $port); using $actual"
     port="$actual"
+    # Persist the correction so later invocations (and commands that don't
+    # call this, like stop) agree on the port. Never fail the command if the
+    # config is missing or not writable.
+    if [[ -w "$root"/config ]]; then
+      save_config || msg "Warning: could not persist corrected port to $root/config"
+    fi
   fi
 }
 
