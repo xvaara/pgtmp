@@ -85,16 +85,29 @@ tune_cmd=
 
 function main {
   local args=()
+  local cmd_seen=n
   while [[ $# -gt 0 ]]
   do
     case "$1" in
-      start|stop|restart|status)
-                           args+=( ctl "$1" ) ;;
-      rm)                  args+=( clean ) ;;
-      reset)               args+=( reset ) ;;
       -d|--directory)      root="$2" ; shift ;;
       --)                  args+=( "$@" ) ; break ;;
-      *)                   args+=( "$1" ) ;;
+      *)
+        # Only the first non-flag word is a subcommand; later words are
+        # arguments to it (e.g. a [database]/[role] named "status") and must
+        # pass through verbatim, not be rewritten as commands.
+        if [[ "$cmd_seen" == n ]]
+        then
+          cmd_seen=y
+          case "$1" in
+            start|stop|restart|status) args+=( ctl "$1" ) ;;
+            rm)                        args+=( clean ) ;;
+            reset)                     args+=( reset ) ;;
+            *)                         args+=( "$1" ) ;;
+          esac
+        else
+          args+=( "$1" )
+        fi
+        ;;
     esac
     shift
   done
