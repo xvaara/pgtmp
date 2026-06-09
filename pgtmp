@@ -6,9 +6,9 @@ function -h {
 cat <<USAGE
  USAGE: pgtmp (-d|--directory <path>)?
         pgtmp setup (-d|--directory <path>)?
-        pgtmp url (-d|--directory <path>)?
+        pgtmp url [database] [role] (-d|--directory <path>)?
         pgtmp start|stop|restart|status (-d|--directory <path>)?
-        pgtmp connect (-d|--directory <path>)?
+        pgtmp connect [database] [role] (-d|--directory <path>)?
         pgtmp logs (-d|--directory <path>)?
         pgtmp reset (-d|--directory <path>)?
         pgtmp rm (-d|--directory <path>)?
@@ -28,17 +28,29 @@ cat <<USAGE
     - Ephemeral speed optimizations (disable fsync, etc.)
     - Tune command (default: timescaledb-tune)
 
- pgtmp url
+ pgtmp url [database] [role]
 
   Obtain the Postgres URL for connecting (always a UNIX socket-based URL).
+  Both default to the configured role (the pgtmp one-role/one-database
+  convention). Pass [database], optionally followed by [role], to target a
+  different database in the cluster -- e.g. a restored production dump whose
+  database and owning role are not named after you:
+
+    pgtmp url sirate mairi
 
  pgtmp start|stop|restart|status
 
   Start, stop, restart or poll the status of the server.
 
- pgtmp connect
+ pgtmp connect [database] [role]
 
   Connect to the database, starting the server if it's not already started.
+  Both default to the configured role; pass [database], optionally followed by
+  [role], to open a psql session against a different database in the cluster
+  (e.g. a restored production dump). Any further arguments are forwarded to psql:
+
+    pgtmp connect sirate mairi
+    pgtmp connect sirate mairi -c 'select count(*) from app_public.weathers'
 
  pgtmp logs
 
@@ -73,16 +85,29 @@ tune_cmd=
 
 function main {
   local args=()
+  local cmd_seen=n
   while [[ $# -gt 0 ]]
   do
     case "$1" in
-      start|stop|restart|status)
-                           args+=( ctl "$1" ) ;;
-      rm)                  args+=( clean ) ;;
-      reset)               args+=( reset ) ;;
       -d|--directory)      root="$2" ; shift ;;
       --)                  args+=( "$@" ) ; break ;;
-      *)                   args+=( "$1" ) ;;
+      *)
+        # Only the first non-flag word is a subcommand; later words are
+        # arguments to it (e.g. a [database]/[role] named "status") and must
+        # pass through verbatim, not be rewritten as commands.
+        if [[ "$cmd_seen" == n ]]
+        then
+          cmd_seen=y
+          case "$1" in
+            start|stop|restart|status) args+=( ctl "$1" ) ;;
+            rm)                        args+=( clean ) ;;
+            reset)                     args+=( reset ) ;;
+            *)                         args+=( "$1" ) ;;
+          esac
+        else
+          args+=( "$1" )
+        fi
+        ;;
     esac
     shift
   done
@@ -99,13 +124,17 @@ function load_config {
   if [[ -f "$root"/config ]]; then
     source "$root"/config
   fi
-  # Default role to current user if not set
+  # Default role/port if the config omitted them (or predates these fields)
   [[ -n "$role" ]] || role="$admin"
+  [[ -n "$port" ]] || port=5432
 }
 
 function save_config {
   mkdir -p "$root"
-  cat > "$root"/config <<EOF
+  # Write to a temp file then rename, so a concurrent reader (load_config's
+  # `source`) never sees a half-written config.
+  local tmp="$root"/.config.$$
+  cat > "$tmp" <<EOF
 role='$(printf '%s' "$role" | sed "s/'/'\\\\''/g")'
 bind_localhost='$(printf '%s' "$bind_localhost" | sed "s/'/'\\\\''/g")'
 port='$(printf '%s' "$port" | sed "s/'/'\\\\''/g")'
@@ -113,6 +142,7 @@ extensions='$(printf '%s' "$extensions" | sed "s/'/'\\\\''/g")'
 unsafe_speed='$(printf '%s' "$unsafe_speed" | sed "s/'/'\\\\''/g")'
 tune_cmd='$(printf '%s' "$tune_cmd" | sed "s/'/'\\\\''/g")'
 EOF
+  mv -f "$tmp" "$root"/config
 }
 
 function check_port {
@@ -143,6 +173,47 @@ function resolve_port_conflict {
     fi
     port="${input:-$((port + 1))}"
   done
+}
+
+function running_port {
+  # Echo the port the live server is actually listening on, read from
+  # postmaster.pid (line 4). Empty (and exit 0) if not running/unreadable.
+  local pidfile="$root/db/postmaster.pid" p
+  [[ -f "$pidfile" ]] || return 0
+  is_running 2>/dev/null || return 0
+  p="$(sed -n '4p' "$pidfile" 2>/dev/null || true)"
+  [[ "$p" =~ ^[0-9]+$ ]] && printf '%s' "$p"
+  return 0
+}
+
+# Per-run state for reconcile_port/persist_port (memoization + dirty flag).
+port_synced=n
+port_corrected=n
+
+function reconcile_port {
+  # Adopt the live server's actual port when it differs from the configured one
+  # (e.g. a stale config from an older pgtmp), so we don't build a socket path
+  # for a port nothing is listening on. In-memory only and memoized, so the
+  # connection helpers don't each re-run `pg_ctl status`. Persisting is a
+  # separate step (persist_port), reserved for commands that mutate state.
+  [[ "$port_synced" == y ]] && return 0
+  port_synced=y
+  local actual
+  actual="$(running_port)"
+  if [[ -n "$actual" && "$actual" != "$port" ]]; then
+    msg "NB: server already running on port $actual (config says $port); using $actual"
+    port="$actual"
+    port_corrected=y
+  fi
+}
+
+function persist_port {
+  # Write a reconciled port back to config so later invocations (and commands
+  # that don't reconcile, e.g. stop) agree on it. Creates config if absent as
+  # long as the directory is writable; never fails the calling command.
+  [[ "$port_corrected" == y ]] || return 0
+  [[ -d "$root" && -w "$root" ]] || return 0
+  save_config || msg "Warning: could not persist corrected port to $root/config"
 }
 
 function prompt_setup {
@@ -191,17 +262,43 @@ function setup {
   fi
 }
 
+function parse_db_role {
+  # Consume optional leading [database] [role] from the args, stopping at the
+  # first arg that looks like a psql option (so flag-only calls pass through).
+  # Sets globals db/conn_role (default $role) and `consumed` = how many leading
+  # args the caller should shift before forwarding the rest to psql.
+  db="$role" ; conn_role="$role" ; consumed=0
+  if [[ $# -ge 1 && "$1" != -* ]]; then db="$1" ; shift ; consumed=1 ; fi
+  if [[ $# -ge 1 && "$1" != -* ]]; then conn_role="$1" ; consumed=2 ; fi
+}
+
+function psql_conn {
+  # Open psql on the cluster socket as <role> against <db>; the rest is psql's.
+  local u="$1" d="$2" ; shift 2
+  reconcile_port
+  psql -h "$(absroot)" -p "$port" -U "$u" -d "$d" "$@"
+}
+
 function connect {
+  local db conn_role consumed
+  parse_db_role "$@" ; shift "$consumed"
   if ! is_running
   then
     start_server
     trap finalize EXIT
   fi
-  sql "$@"
+  # Reconcile + persist before the (blocking) session so a stale config is
+  # healed on disk; connect is the one connection command that writes config.
+  reconcile_port
+  persist_port
+  psql_conn "$conn_role" "$db" "$@"
 }
 
 function url {
-  out "postgres://$role@[$(absroot)]/$role"
+  local db conn_role consumed
+  parse_db_role "$@"
+  reconcile_port
+  out "postgres://$conn_role@[$(absroot)]:$port/$db"
 }
 
 function absroot {
@@ -290,11 +387,11 @@ function ctl {
 }
 
 function sql {
-  psql -h "$(absroot)" --dbname="user=$role dbname=$role" "$@"
+  psql_conn "$role" "$role" "$@"
 }
 
 function sql_admin {
-  psql -h "$(absroot)" --dbname="user=$admin dbname=template1" "$@"
+  psql_conn "$admin" template1 "$@"
 }
 
 function logs {
